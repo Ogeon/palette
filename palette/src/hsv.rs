@@ -422,7 +422,7 @@ where
 
 impl<S, T> FromColorUnclamped<Hwb<S, T>> for Hsv<S, T>
 where
-    T: One + Zero + IsValidDivisor + Arithmetics,
+    T: One + Zero + IsValidDivisor + Arithmetics + PartialCmp + Clone,
     T::Mask: LazySelect<T>,
 {
     #[inline]
@@ -434,12 +434,20 @@ where
             ..
         } = hwb;
 
-        let value = T::one() - blackness;
+        let sum = whiteness.clone() + &blackness;
+
+        let value = lazy_select! {
+            if sum.gt_eq(&T::one()) => whiteness.clone() / &sum,
+            else => T::one() - blackness,
+        };
 
         // avoid divide by zero
         let saturation = lazy_select! {
-            if value.is_valid_divisor() => T::one() - (whiteness / &value),
-            else => T::zero(),
+            if sum.gt_eq(&T::one()) => T::zero(),
+            else => lazy_select! {
+                if value.is_valid_divisor() => T::one() - (whiteness / &value),
+                else => T::zero(),
+            },
         };
 
         Hsv {
@@ -594,6 +602,28 @@ mod test {
 
             assert_relative_eq!(a, b);
             assert_relative_eq!(a, c);
+        }
+
+        #[test]
+        fn hwb_achromatic_normalization() {
+            use crate::{convert::FromColorUnclamped, Hwb};
+
+            // When whiteness + blackness >= 1, CSS Color 4 / Smith-Lyons HWB
+            // normalizes the color to neutral gray with value = w / (w + b).
+            let hsv_equal = Hsv::from_color_unclamped(Hwb::new_srgb(120.0, 0.8, 0.8));
+            assert_relative_eq!(hsv_equal.saturation, 0.0);
+            assert_relative_eq!(hsv_equal.value, 0.5);
+
+            let rgb_equal = Srgb::from_color(Hwb::new_srgb(120.0, 0.8, 0.8));
+            assert_relative_eq!(rgb_equal, Srgb::new(0.5, 0.5, 0.5));
+
+            let hsv_skewed = Hsv::from_color_unclamped(Hwb::new_srgb(240.0, 0.9, 0.3));
+            assert_relative_eq!(hsv_skewed.saturation, 0.0);
+            assert_relative_eq!(hsv_skewed.value, 0.75);
+
+            let hsv_boundary = Hsv::from_color_unclamped(Hwb::new_srgb(60.0, 0.6, 0.4));
+            assert_relative_eq!(hsv_boundary.saturation, 0.0);
+            assert_relative_eq!(hsv_boundary.value, 0.6);
         }
     }
 
