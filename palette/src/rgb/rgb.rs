@@ -1199,6 +1199,12 @@ impl<S> FromStr for Rgb<S, u8> {
     /// the leading '#') into an [`Rgb<S, u8>`] value.
     fn from_str(hex: &str) -> Result<Self, Self::Err> {
         let hex_code = hex.strip_prefix('#').map_or(hex, |stripped| stripped);
+        // The length-based dispatch below indexes `hex_code` by byte, which is
+        // only valid for ASCII. Reject non-ASCII input up front so a multi-byte
+        // character cannot cause a panic on a non-char-boundary slice.
+        if !hex_code.is_ascii() {
+            return Err(FromHexError::HexFormatError("invalid hex code format"));
+        }
         match hex_code.len() {
             3 => Ok(Self::from_components(rgb_from_hex_4bit(hex_code)?)),
             6 => Ok(Self::from_components(rgb_from_hex_8bit(hex_code)?)),
@@ -1214,6 +1220,9 @@ impl<S> FromStr for Rgba<S, u8> {
     /// without the leading '#') into an [`Rgba<S, u8>`] value.
     fn from_str(hex: &str) -> Result<Self, Self::Err> {
         let hex_code = hex.strip_prefix('#').map_or(hex, |stripped| stripped);
+        if !hex_code.is_ascii() {
+            return Err(FromHexError::RgbaHexFormatError("invalid hex code format"));
+        }
         match hex_code.len() {
             4 => Ok(Self::from_components(rgba_from_hex_4bit(hex_code)?)),
             8 => Ok(Self::from_components(rgba_from_hex_8bit(hex_code)?)),
@@ -1229,6 +1238,9 @@ impl<S> FromStr for Rgb<S, u16> {
     /// without the leading '#') into an [`Rgb<S, u16>`] value.
     fn from_str(hex: &str) -> Result<Self, Self::Err> {
         let hex_code = hex.strip_prefix('#').map_or(hex, |stripped| stripped);
+        if !hex_code.is_ascii() {
+            return Err(FromHexError::HexFormatError("invalid hex code format"));
+        }
         match hex_code.len() {
             3 | 6 => Ok(Rgb::<S, u8>::from_str(hex_code)?.into_format()),
             12 => Ok(Self::from_components(rgb_from_hex_16bit(hex_code)?)),
@@ -1244,6 +1256,9 @@ impl<S> FromStr for Rgba<S, u16> {
     /// or without the leading '#') into an [`Rgba<S, u16>`] value.
     fn from_str(hex: &str) -> Result<Self, Self::Err> {
         let hex_code = hex.strip_prefix('#').map_or(hex, |stripped| stripped);
+        if !hex_code.is_ascii() {
+            return Err(FromHexError::RgbaHexFormatError("invalid hex code format"));
+        }
         match hex_code.len() {
             4 | 8 => Ok(Rgba::<S, u8>::from_str(hex_code)?.into_format()),
             16 => Ok(Self::from_components(rgba_from_hex_16bit(hex_code)?)),
@@ -1260,6 +1275,9 @@ impl<S> FromStr for Rgb<S, u32> {
     /// value.
     fn from_str(hex: &str) -> Result<Self, Self::Err> {
         let hex_code = hex.strip_prefix('#').map_or(hex, |stripped| stripped);
+        if !hex_code.is_ascii() {
+            return Err(FromHexError::HexFormatError("invalid hex code format"));
+        }
         match hex_code.len() {
             3 | 6 => Ok(Rgb::<S, u8>::from_str(hex_code)?.into_format()),
             12 => Ok(Rgb::<S, u16>::from_str(hex_code)?.into_format()),
@@ -1277,6 +1295,9 @@ impl<S> FromStr for Rgba<S, u32> {
     /// value.
     fn from_str(hex: &str) -> Result<Self, Self::Err> {
         let hex_code = hex.strip_prefix('#').map_or(hex, |stripped| stripped);
+        if !hex_code.is_ascii() {
+            return Err(FromHexError::RgbaHexFormatError("invalid hex code format"));
+        }
         match hex_code.len() {
             4 | 8 => Ok(Rgba::<S, u8>::from_str(hex_code)?.into_format()),
             16 => Ok(Rgba::<S, u16>::from_str(hex_code)?.into_format()),
@@ -1894,6 +1915,68 @@ mod test {
             "#ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
         );
         assert!(matches!(c, Err(FromHexError::RgbaHexFormatError(_))));
+    }
+
+    #[test]
+    fn from_str_non_ascii_is_error() {
+        // The length-based dispatch indexes the hex string by byte. A non-ASCII
+        // character whose bytes make the string match one of the accepted
+        // lengths used to slice on a non-char-boundary and panic. It must return
+        // a format error instead. "é" is two bytes, so each input below has a
+        // byte length that would otherwise be dispatched to a parser.
+        macro_rules! assert_rgb_format_err {
+            ($ty:ty, $len:expr) => {{
+                let s = format!("é{}", "f".repeat($len - 2));
+                assert_eq!(s.len(), $len);
+                let c = Rgb::<Srgb, $ty>::from_str(&s);
+                assert!(
+                    matches!(c, Err(FromHexError::HexFormatError(_))),
+                    "Rgb<{}> for {:?} gave {:?}",
+                    stringify!($ty),
+                    s,
+                    c
+                );
+            }};
+        }
+        macro_rules! assert_rgba_format_err {
+            ($ty:ty, $len:expr) => {{
+                let s = format!("é{}", "f".repeat($len - 2));
+                assert_eq!(s.len(), $len);
+                let c = Rgba::<Srgb, $ty>::from_str(&s);
+                assert!(
+                    matches!(c, Err(FromHexError::RgbaHexFormatError(_))),
+                    "Rgba<{}> for {:?} gave {:?}",
+                    stringify!($ty),
+                    s,
+                    c
+                );
+            }};
+        }
+
+        // u8: 3 (4-bit) and 6 (8-bit) nibbles.
+        assert_rgb_format_err!(u8, 3);
+        assert_rgb_format_err!(u8, 6);
+        assert_rgba_format_err!(u8, 4);
+        assert_rgba_format_err!(u8, 8);
+        // u16: 12/16 hex digits map to the 16-bit parser.
+        assert_rgb_format_err!(u16, 12);
+        assert_rgba_format_err!(u16, 16);
+        // u32: 24/32 hex digits map to the 32-bit parser.
+        assert_rgb_format_err!(u32, 24);
+        assert_rgba_format_err!(u32, 32);
+        // f32/f64 delegate to the integer parsers above.
+        assert_rgb_format_err!(f32, 3);
+        assert_rgb_format_err!(f32, 12);
+        assert_rgba_format_err!(f32, 8);
+        assert_rgb_format_err!(f64, 6);
+        assert_rgb_format_err!(f64, 24);
+        assert_rgba_format_err!(f64, 32);
+
+        // A leading '#' must behave the same way.
+        assert!(matches!(
+            Rgb::<Srgb, u8>::from_str("#éa"),
+            Err(FromHexError::HexFormatError(_))
+        ));
     }
 
     #[test]
