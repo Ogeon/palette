@@ -272,6 +272,10 @@ where
         // Select different coefficients depending on which component goes below zero first
         // wl, wm and ws are coefficients for https://en.wikipedia.org/wiki/LMS_color_space
         // -- the color space modelling human perception.
+        //
+        // Near sRGB blue, rounding can make both strict tests fail. Since
+        // blue can only reach zero first between red and green (b > 0),
+        // choose green for negative b whenever red was ruled out.
         let (k0, k1, k2, k3, k4, wl, wm, ws) =
             if T::from_f64(-1.88170328) * &a - T::from_f64(0.80936493) * &b > T::one() {
                 // red component at zero first
@@ -285,7 +289,9 @@ where
                     T::from_f64(-3.3077115913),
                     T::from_f64(0.2309699292),
                 )
-            } else if T::from_f64(1.81444104) * &a - T::from_f64(1.19445276) * &b > T::one() {
+            } else if b < T::from_f64(0.0)
+                || T::from_f64(1.81444104) * &a - T::from_f64(1.19445276) * &b > T::one()
+            {
                 //green component at zero first
                 (
                     T::from_f64(0.73956515),
@@ -599,8 +605,12 @@ mod tests {
         let saturation_64 = LC::max_saturation(normalized_a, normalized_b);
         let saturation_32 = LC::max_saturation(normalized_a as f32, normalized_b as f32);
 
-        // EPSILON should be 1e-6. See issue https://github.com/Ogeon/palette/issues/296
-        const EPSILON: f32 = 3e-1;
+        // Pure blue lies on the gamut boundary, so its own C/L also
+        // estimates the maximum independently of the branch selection.
+        let blue_saturation = (oklab_64.get_chroma() / oklab_64.l) as f32;
+        assert_relative_eq!(saturation_32, blue_saturation, epsilon = 2e-5);
+
+        const EPSILON: f32 = 1e-6;
         assert_relative_eq!(
             saturation_32,
             saturation_64 as f32,
