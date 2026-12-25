@@ -124,14 +124,32 @@ macro_rules! impl_angle_float {
             impl SignedAngle for $ty {
                 #[inline]
                 fn normalize_signed_angle(self) -> Self {
-                    self - Round::ceil(((self + 180.0) / 360.0) - 1.0) * 360.0
+                    // Adding half a turn before reducing can round away
+                    // the difference between adjacent values near 180.
+                    let angle = if (-360.0..=360.0).contains(&self) {
+                        self
+                    } else {
+                        self % 360.0
+                    };
+                    if angle > 180.0 {
+                        angle - 360.0
+                    } else if angle <= -180.0 {
+                        angle + 360.0
+                    } else {
+                        angle
+                    }
                 }
             }
 
             impl UnsignedAngle for $ty {
                 #[inline]
                 fn normalize_unsigned_angle(self) -> Self {
-                    let normalized = self - (Round::floor(self / 360.0) * 360.0);
+                    let angle = if (-360.0..=360.0).contains(&self) {
+                        self
+                    } else {
+                        self % 360.0
+                    };
+                    let normalized = if angle < 0.0 { angle + 360.0 } else { angle };
 
                     // Check for issues with very small numbers
                     if normalized.is_subnormal() || normalized >= 360.0 {
@@ -170,7 +188,7 @@ macro_rules! impl_from_angle_u8 {
                 #[inline]
                 fn from_angle(angle: $float_ty) -> Self {
                     let normalized = angle.normalize_unsigned_angle() / $float_ty::full_rotation();
-                    let rounded = (normalized * 256.0).round();
+                    let rounded = Round::round(normalized * 256.0);
 
                     if rounded > 255.5 {
                         0
@@ -235,5 +253,23 @@ mod test {
 
         let h2 = -5e-324_f64;
         assert!(h2.normalize_unsigned_angle() >= 0.0);
+    }
+
+    #[test]
+    fn signed_angle_just_above_half_a_turn() {
+        let above = f32::from_bits(180.0f32.to_bits() + 1);
+        assert_eq!(RgbHue::new(above).into_degrees(), above - 360.0);
+        let above = f64::from_bits(180.0f64.to_bits() + 1);
+        assert_eq!(RgbHue::new(above).into_degrees(), above - 360.0);
+        assert_eq!(RgbHue::new(-180.0f64).into_degrees(), 180.0);
+    }
+
+    #[test]
+    fn large_angles_keep_the_remainder() {
+        // Both inputs are exactly representable, including the final 280 degrees.
+        assert_eq!(RgbHue::new(1e10f32).into_positive_degrees(), 280.0);
+        assert_eq!(RgbHue::new(-1e10f32).into_degrees(), 80.0);
+        assert_eq!(RgbHue::new(1e20f64).into_degrees(), -80.0);
+        assert_eq!(RgbHue::new(-1e20f64).into_positive_degrees(), 80.0);
     }
 }

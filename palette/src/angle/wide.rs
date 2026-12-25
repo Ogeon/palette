@@ -1,6 +1,7 @@
 use ::wide::{f32x4, f32x8, f64x2, f64x4, CmpEq};
 
 use super::*;
+use crate::num::IntoScalarArray;
 
 macro_rules! impl_angle_wide_float {
     ($($ty: ident),+) => {
@@ -41,22 +42,20 @@ macro_rules! impl_angle_wide_float {
             impl SignedAngle for $ty {
                 #[inline]
                 fn normalize_signed_angle(self) -> Self {
-                    self - Round::ceil(((self + 180.0) / 360.0) - 1.0) * 360.0
+                    self.into_array().map(SignedAngle::normalize_signed_angle).into()
                 }
             }
 
             impl UnsignedAngle for $ty {
                 #[inline]
                 fn normalize_unsigned_angle(self) -> Self {
-                    use crate::{num::PartialCmp, bool_mask::Select};
+                    use crate::{bool_mask::Select, num::PartialCmp};
 
-                    let normalized = self - (Round::floor(self / 360.0) * 360.0);
-
-                    // Check for issues with very small numbers
-                    (normalized.gt_eq(&Self::splat(0.0)) & normalized.lt(&Self::splat(360.0))).select(
-                        normalized,
-                        Self::splat(0.0)
-                    )
+                    let normalized = Self::from(
+                        self.into_array().map(UnsignedAngle::normalize_unsigned_angle)
+                    );
+                    // Keep the existing zero fallback for non-finite lanes.
+                    normalized.gt_eq(&Self::splat(0.0)).select(normalized, Self::splat(0.0))
                 }
             }
         )+
@@ -78,5 +77,18 @@ mod test {
         let normalized = hue.normalize_unsigned_angle();
         assert!(normalized.lt(&f64x2::splat(360.0)).is_true());
         assert!(normalized.gt_eq(&f64x2::splat(0.0)).is_true());
+    }
+
+    #[test]
+    fn normalize_mixed_rotations() {
+        use crate::angle::SignedAngle;
+        use wide::f32x4;
+
+        let above = f32::from_bits(180.0f32.to_bits() + 1);
+        let hue = f32x4::new([above, -180.0, 1e10, -1e10]);
+        let signed: [f32; 4] = hue.normalize_signed_angle().into();
+        let unsigned: [f32; 4] = hue.normalize_unsigned_angle().into();
+        assert_eq!(signed, [above - 360.0, 180.0, -80.0, 80.0]);
+        assert_eq!(unsigned, [above, 180.0, 280.0, 80.0]);
     }
 }
