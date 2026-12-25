@@ -1,9 +1,6 @@
 //! Traits for working with stimulus colors and values, such as RGB and XYZ.
 
-use crate::{
-    clamp,
-    num::{One, Real, Round, Zero},
-};
+use crate::num::{One, Real, Zero};
 
 /// Color components that represent a stimulus intensity.
 ///
@@ -127,7 +124,7 @@ const C52: u64 = 0x4330_0000_0000_0000;
 // NaN -> uint::MAX
 // inf -> uint::MAX
 // -inf -> 0
-// Greater than 2^23 for f64, 2^52 for f64 -> uint::MAX
+// Negative finite values -> 0
 macro_rules! convert_float_to_uint {
     ($float: ident; direct ($($direct_target: ident),+); $(via $temporary: ident ($($target: ident),+);)*) => {
         $(
@@ -136,7 +133,7 @@ macro_rules! convert_float_to_uint {
                 fn into_stimulus(self) -> $direct_target {
                     let max = $direct_target::max_intensity() as $float;
                     let scaled = (self * max).min(max);
-                    let f = scaled + f32::from_bits(C23);
+                    let f = scaled.max(0.0) + f32::from_bits(C23);
                     (f.to_bits().saturating_sub(C23)) as $direct_target
                 }
             }
@@ -149,7 +146,7 @@ macro_rules! convert_float_to_uint {
                     fn into_stimulus(self) -> $target {
                         let max = $target::max_intensity() as $temporary;
                         let scaled = (self as $temporary * max).min(max);
-                        let f = scaled + f64::from_bits(C52);
+                        let f = scaled.max(0.0) + f64::from_bits(C52);
                         (f.to_bits().saturating_sub(C52)) as  $target
                     }
                 }
@@ -168,11 +165,49 @@ macro_rules! convert_double_to_uint {
                 fn into_stimulus(self) -> $direct_target {
                     let max = $direct_target::max_intensity() as $double;
                     let scaled = (self * max).min(max);
-                    let f = scaled + f64::from_bits(C52);
+                    let f = scaled.max(0.0) + f64::from_bits(C52);
                     (f.to_bits().saturating_sub(C52)) as $direct_target
                 }
             }
         )+
+    };
+}
+
+// The rounding bias above only works up to 2^52. For wider targets,
+// converting MAX to f64 gives the next power of two, so scaling is exact.
+macro_rules! convert_float_to_wide_uint {
+    ($target:ident) => {
+        impl IntoStimulus<$target> for f32 {
+            #[inline]
+            fn into_stimulus(self) -> $target {
+                f64::from(self).into_stimulus()
+            }
+        }
+
+        impl IntoStimulus<$target> for f64 {
+            #[inline]
+            fn into_stimulus(self) -> $target {
+                if self <= 0.0 {
+                    return 0;
+                }
+                if self >= 1.0 || self.is_nan() {
+                    return $target::MAX;
+                }
+
+                let scaled = self * ($target::MAX as f64);
+                let whole = scaled as $target;
+
+                // The exact result before rounding is scaled - self. Above
+                // 0.5, scaled is integral and we must round down by one.
+                // At 0.5, whole is even. Below 0.5 the correction can
+                // only affect exact half steps, which round down.
+                if self > 0.5 {
+                    whole - 1
+                } else {
+                    whole + $target::from(scaled - whole as f64 > 0.5)
+                }
+            }
+        }
     };
 }
 
@@ -221,20 +256,19 @@ macro_rules! convert_uint_to_float {
 }
 
 macro_rules! convert_uint_to_uint {
-    ($uint: ident; $(via $temporary: ident ($($target: ident),+);)*) => {
+    ($uint:ident; $($target:ident),+) => {
         $(
-            $(
-                impl IntoStimulus<$target> for $uint {
-                    #[inline]
-                    fn into_stimulus(self) -> $target {
-                        let target_max = $target::max_intensity() as $temporary;
-                        let own_max = $uint::max_intensity() as $temporary;
-                        let scaled = (self as $temporary / own_max) * target_max;
-                        clamp(Round::round(scaled), 0.0, target_max) as $target
-                    }
+            impl IntoStimulus<$target> for $uint {
+                #[inline]
+                fn into_stimulus(self) -> $target {
+                    // All supported widths are powers of two. The ratio
+                    // of the maxima is an odd integer, so there are no ties.
+                    let step = $uint::MAX / $target::MAX as $uint;
+                    let rounded = self / step + $uint::from(self % step > step / 2);
+                    rounded as $target
                 }
-            )+
-        )*
+            }
+        )+
     };
 }
 
@@ -264,7 +298,7 @@ impl IntoStimulus<f64> for f32 {
         f64::from(self)
     }
 }
-convert_float_to_uint!(f32; direct (u8, u16); via f64 (u32, u64, u128););
+convert_float_to_uint!(f32; direct (u8, u16); via f64 (u32););
 
 impl IntoStimulus<f32> for f64 {
     #[inline]
@@ -272,24 +306,26 @@ impl IntoStimulus<f32> for f64 {
         self as f32
     }
 }
-convert_double_to_uint!(f64; direct (u8, u16, u32, u64, u128););
+convert_double_to_uint!(f64; direct (u8, u16, u32););
+convert_float_to_wide_uint!(u64);
+convert_float_to_wide_uint!(u128);
 
 convert_uint_to_larger_uint!(u8; next u16 (u32, u64, u128));
 
 convert_uint_to_float!(u16; via f32 (f32); via f64 (f64););
-convert_uint_to_uint!(u16; via f32 (u8););
+convert_uint_to_uint!(u16; u8);
 convert_uint_to_larger_uint!(u16; next u32 (u64, u128));
 
 convert_uint_to_float!(u32; via f64 (f32, f64););
-convert_uint_to_uint!(u32; via f64 (u8, u16););
+convert_uint_to_uint!(u32; u8, u16);
 convert_uint_to_larger_uint!(u32; next u64 (u128));
 
 convert_uint_to_float!(u64; via f64 (f32, f64););
-convert_uint_to_uint!(u64; via f64 (u8, u16, u32););
+convert_uint_to_uint!(u64; u8, u16, u32);
 convert_uint_to_larger_uint!(u64; next u128 ());
 
 convert_uint_to_float!(u128; via f64 (f32, f64););
-convert_uint_to_uint!(u128; via f64 (u8, u16, u32, u64););
+convert_uint_to_uint!(u128; u8, u16, u32, u64);
 
 #[cfg(test)]
 mod test {
@@ -397,5 +433,47 @@ mod test {
         for n in (0..=255).step_by(5) {
             assert_relative_eq!(IntoStimulus::<f64>::into_stimulus(n), into_stimulus_old(n))
         }
+    }
+
+    #[test]
+    fn negative_components_clamp_to_zero() {
+        assert_eq!(IntoStimulus::<u8>::into_stimulus(-35_000.0f32), 0);
+        assert_eq!(IntoStimulus::<u16>::into_stimulus(-129.0f32), 0);
+        assert_eq!(IntoStimulus::<u32>::into_stimulus(-1e8f64), 0);
+        assert_eq!(IntoStimulus::<u64>::into_stimulus(f64::NEG_INFINITY), 0);
+    }
+
+    #[test]
+    fn float_to_wide_uint() {
+        assert_eq!(IntoStimulus::<u64>::into_stimulus(1.0f32), u64::MAX);
+        assert_eq!(IntoStimulus::<u128>::into_stimulus(1.0f64), u128::MAX);
+        assert_eq!(IntoStimulus::<u128>::into_stimulus(0.5f32), 1 << 127);
+        assert_eq!(
+            IntoStimulus::<u64>::into_stimulus(0.75f64),
+            3 * (1 << 62) - 1
+        );
+        assert_eq!(IntoStimulus::<u128>::into_stimulus(f32::NAN), u128::MAX);
+        assert_eq!(IntoStimulus::<u64>::into_stimulus(f64::INFINITY), u64::MAX);
+
+        // Half of one step on the power-of-two scale is just below
+        // half of one step on the actual scale.
+        let step = 1.0 / (u64::MAX as f64);
+        assert_eq!(IntoStimulus::<u64>::into_stimulus(0.5 * step), 0);
+        assert_eq!(IntoStimulus::<u64>::into_stimulus(1.5 * step), 1);
+        assert_eq!(IntoStimulus::<u64>::into_stimulus(1.75 * step), 2);
+    }
+
+    #[test]
+    fn narrowing_preserves_integer_steps() {
+        let value = u64::MAX - 1;
+        let expanded: u128 = value.into_stimulus();
+        assert_eq!(IntoStimulus::<u64>::into_stimulus(expanded), value);
+
+        // No integer input is exactly halfway between the two middle values.
+        let lower = u64::MAX / 2;
+        assert_eq!(IntoStimulus::<u8>::into_stimulus(lower), 127);
+        assert_eq!(IntoStimulus::<u8>::into_stimulus(lower + 1), 128);
+        assert_eq!(IntoStimulus::<u32>::into_stimulus(lower), u32::MAX / 2);
+        assert_eq!(IntoStimulus::<u64>::into_stimulus(u128::MAX), u64::MAX);
     }
 }
