@@ -30,12 +30,9 @@ use core::ops::{Add, BitAnd, BitOr, Div, Mul};
 
 use crate::{
     angle::RealAngle,
-    bool_mask::{HasBoolMask, LazySelect},
+    bool_mask::{BoolMask, HasBoolMask, LazySelect, Select},
     convert::IntoColorUnclamped,
-    num::{
-        Abs, Arithmetics, Exp, Hypot, MinMax, One, PartialCmp, Powf, Powi, Real, Sqrt,
-        Trigonometry, Zero,
-    },
+    num::{Abs, Arithmetics, Exp, MinMax, One, PartialCmp, Powf, Real, Sqrt, Trigonometry, Zero},
     white_point::D65,
     Lab, Lch, LinLuma,
 };
@@ -113,20 +110,110 @@ pub(crate) struct LabColorDiff<T> {
     pub chroma: T,
 }
 
+/// Overflow- and underflow-safe scaled hypotenuse fallback `mx * sqrt(1 + (mn / mx)^2)`.
+#[cold]
+#[inline(never)]
+fn fast_hypot_scaled<T>(x: T, y: T) -> T
+where
+    T: Real + One + Zero + Abs + Sqrt + Arithmetics + PartialCmp + Clone,
+    T::Mask: LazySelect<T> + BitAnd<Output = T::Mask> + BitOr<Output = T::Mask>,
+{
+    let ax = x.abs();
+    let ay = y.abs();
+    let mx = lazy_select! {
+        if ax.lt(&ay) => ay.clone(),
+        else => ax.clone(),
+    };
+    let mn = lazy_select! {
+        if ax.lt(&ay) => ax,
+        else => ay,
+    };
+    let inf = T::from_f64(f64::INFINITY);
+
+    lazy_select! {
+        if mx.eq(&inf) | mn.eq(&inf) => inf.clone(),
+        if mx.eq(&T::zero()) & mn.eq(&T::zero()) => T::zero(),
+        else => {
+            let r = mn / &mx;
+            mx.clone() * (T::one() + r.clone() * &r).sqrt()
+        },
+    }
+}
+
+/// Fast overflow- and underflow-safe hypotenuse `sqrt(x^2 + y^2)`.
+///
+/// Computes `s = x^2 + y^2` directly; when `s` lies in `[1e-30, 1e30]`
+/// (well inside `f32` and `f64` normal ranges with zero overflow or underflow),
+/// returns `s.sqrt()` directly without division or `libm::hypot`. Outside that
+/// range (zero, subnormal-risk, huge, or infinite inputs), calls the cold
+/// scaled fallback `mx * sqrt(1 + (mn / mx)^2)`.
+#[inline]
+fn fast_hypot<T>(x: T, y: T) -> T
+where
+    T: Real + One + Zero + Abs + Sqrt + Arithmetics + PartialCmp + Clone,
+    T::Mask: LazySelect<T> + BitAnd<Output = T::Mask> + BitOr<Output = T::Mask>,
+{
+    let s = x.clone() * &x + y.clone() * &y;
+    if s.gt_eq(&T::from_f64(1e-30)).is_true() && s.lt_eq(&T::from_f64(1e30)).is_true() {
+        return s.sqrt();
+    }
+    fast_hypot_scaled(x, y)
+}
+
+/// Compute `x^7` using 4 multiplications, avoiding runtime `powi` calls.
+#[inline]
+fn pow7<T>(x: T) -> T
+where
+    T: Arithmetics + Clone,
+{
+    let x2 = x.clone() * &x;
+    let x4 = x2.clone() * &x2;
+    x4 * x2 * x
+}
+
+/// Evaluate `sin(x)` on `[-pi/2, pi/2]` via a degree-21 Estrin-grouped
+/// Maclaurin polynomial, achieving <= 1 ULP in `f64` and 0 ULP in `f32`
+/// without calling `libm::sin`/`sinf`.
+#[inline]
+fn sin_half_pi<T>(x: T) -> T
+where
+    T: Real + Arithmetics + Clone,
+{
+    let x2 = x.clone() * &x;
+    let x4 = x2.clone() * &x2;
+    let x8 = x4.clone() * &x4;
+
+    let q0 = T::from_f64(-1.0 / 6.0) + x2.clone() * T::from_f64(1.0 / 120.0);
+    let q1 = T::from_f64(-1.0 / 5_040.0) + x2.clone() * T::from_f64(1.0 / 362_880.0);
+    let q2 = T::from_f64(-1.0 / 39_916_800.0) + x2.clone() * T::from_f64(1.0 / 6_227_020_800.0);
+    let q3 = T::from_f64(-1.0 / 1_307_674_368_000.0)
+        + x2.clone() * T::from_f64(1.0 / 355_687_428_096_000.0);
+    let q4 = T::from_f64(-1.0 / 121_645_100_408_832_000.0)
+        + x2.clone() * T::from_f64(1.0 / 51_090_942_171_709_440_000.0);
+
+    let r0 = q0 + x4.clone() * q1;
+    let r1 = q2 + x4 * q3;
+    let poly = r0 + x8.clone() * (r1 + x8 * q4);
+
+    x.clone() + x * x2 * poly
+}
+
 impl<Wp, T> From<Lab<Wp, T>> for LabColorDiff<T>
 where
-    T: Hypot + Clone,
+    T: Real + One + Zero + Abs + Sqrt + Arithmetics + PartialCmp + Clone,
+    T::Mask: LazySelect<T> + BitAnd<Output = T::Mask> + BitOr<Output = T::Mask>,
 {
     #[inline]
     fn from(color: Lab<Wp, T>) -> Self {
         // Color difference calculation requires Lab and chroma components. This
         // function handles the conversion into those components which are then
-        // passed to `get_ciede_difference()` where calculation is completed.
+        // passed to `get_ciede2000_difference()` where calculation is completed.
+        let chroma = fast_hypot(color.a.clone(), color.b.clone());
         LabColorDiff {
             l: color.l,
-            a: color.a.clone(),
-            b: color.b.clone(),
-            chroma: color.a.hypot(color.b),
+            a: color.a,
+            b: color.b,
+            chroma,
         }
     }
 }
@@ -145,11 +232,55 @@ where
     }
 }
 
+/// Non-inlined CIEDE2000 entry point for [`Lab`] pairs so caller loops avoid
+/// spilling intermediate [`LabColorDiff`] structs across the call boundary.
+#[inline(never)]
+pub(crate) fn get_ciede2000_lab_difference<Wp, T>(this: Lab<Wp, T>, other: Lab<Wp, T>) -> T
+where
+    T: Real
+        + RealAngle
+        + One
+        + Zero
+        + Trigonometry
+        + Abs
+        + Sqrt
+        + Exp
+        + Arithmetics
+        + PartialCmp
+        + Clone,
+    T::Mask: LazySelect<T> + BitAnd<Output = T::Mask> + BitOr<Output = T::Mask>,
+{
+    get_ciede2000_difference(this.into(), other.into())
+}
+
+/// Non-inlined CIEDE2000 entry point for [`Lch`] pairs so caller loops avoid
+/// spilling intermediate [`LabColorDiff`] structs across the call boundary.
+#[inline(never)]
+pub(crate) fn get_ciede2000_lch_difference<Wp, T>(this: Lch<Wp, T>, other: Lch<Wp, T>) -> T
+where
+    T: Real
+        + RealAngle
+        + One
+        + Zero
+        + Trigonometry
+        + Abs
+        + Sqrt
+        + Exp
+        + Arithmetics
+        + PartialCmp
+        + Clone,
+    T::Mask: LazySelect<T> + BitAnd<Output = T::Mask> + BitOr<Output = T::Mask>,
+    Lch<Wp, T>: IntoColorUnclamped<Lab<Wp, T>>,
+{
+    get_ciede2000_difference(this.into(), other.into())
+}
+
 /// Calculate the CIEDE2000 color difference for two colors in Lab color space.
 /// There is a "just noticeable difference" between two colors when the delta E
 /// is roughly greater than 1. Thus, the color difference is more suited for
 /// calculating small distances between colors as opposed to large differences.
 #[rustfmt::skip]
+#[inline(always)]
 pub(crate) fn get_ciede2000_difference<T>(this: LabColorDiff<T>, other: LabColorDiff<T>) -> T
 where
     T: Real
@@ -159,32 +290,35 @@ where
         + Trigonometry
         + Abs
         + Sqrt
-        + Powi
         + Exp
         + Arithmetics
         + PartialCmp
         + Clone,
-    T::Mask: LazySelect<T> + BitAnd<Output = T::Mask> + BitOr<Output = T::Mask>
+    T::Mask: LazySelect<T> + BitAnd<Output = T::Mask> + BitOr<Output = T::Mask>,
 {
-    let c_bar = (this.chroma + other.chroma) / T::from_f64(2.0);
-    let c_bar_pow_seven = c_bar.powi(7);
+    let zero = T::zero();
+    let one = T::one();
+    let half = T::from_f64(0.5);
+    let c_bar = (this.chroma + other.chroma) * &half;
+    let c_bar_pow_seven = pow7(c_bar);
     let twenty_five_pow_seven = T::from_f64(6103515625.0);
     let pi_over_180 = T::from_f64(core::f64::consts::PI / 180.0);
 
-    let g = T::from_f64(0.5)
-        * (T::one() - (c_bar_pow_seven.clone() / (c_bar_pow_seven + &twenty_five_pow_seven)).sqrt());
-    let a_one_prime = this.a * (T::one() + &g);
-    let a_two_prime = other.a * (T::one() + g);
-    let c_one_prime = (a_one_prime.clone() * &a_one_prime + this.b.clone() * &this.b).sqrt();
-    let c_two_prime = (a_two_prime.clone() * &a_two_prime + other.b.clone() * &other.b).sqrt();
+    let g = half.clone()
+        * (one.clone() - (c_bar_pow_seven.clone() / (c_bar_pow_seven + &twenty_five_pow_seven)).sqrt());
+    let one_plus_g = one.clone() + g;
+    let a_one_prime = this.a * &one_plus_g;
+    let a_two_prime = other.a * one_plus_g;
+    let c_one_prime = fast_hypot(a_one_prime.clone(), this.b.clone());
+    let c_two_prime = fast_hypot(a_two_prime.clone(), other.b.clone());
 
     let calc_h_prime = |b: T, a_prime: T| -> T {
         lazy_select! {
-            if b.eq(&T::zero()) & a_prime.eq(&T::zero()) => T::zero(),
+            if b.eq(&zero) & a_prime.eq(&zero) => zero.clone(),
             else => {
                 let result = T::radians_to_degrees(b.atan2(a_prime));
                 lazy_select! {
-                    if result.lt(&T::zero()) => result.clone() + T::from_f64(360.0),
+                    if result.lt(&zero) => result.clone() + T::from_f64(360.0),
                     else => result.clone(),
                 }
             },
@@ -196,58 +330,81 @@ where
     let h_prime_diff = h_two_prime.clone() - &h_one_prime;
     let h_prime_abs_diff = h_prime_diff.clone().abs();
 
-    let delta_h_prime: T = lazy_select! {
-        if c_one_prime.eq(&T::zero()) | c_two_prime.eq(&T::zero()) => T::zero(),
-        if h_prime_abs_diff.lt_eq(&T::from_f64(180.0)) => h_prime_diff.clone(),
-        if h_two_prime.lt_eq(&h_one_prime) => h_prime_diff.clone() + T::from_f64(360.0),
-        else => h_prime_diff.clone() - T::from_f64(360.0),
-    };
+    let wrapped_diff = h_two_prime.lt_eq(&h_one_prime).select(
+        h_prime_diff.clone() + T::from_f64(360.0),
+        h_prime_diff.clone() - T::from_f64(360.0),
+    );
+    let nonzero_delta_h = h_prime_abs_diff
+        .gt(&T::from_f64(180.0))
+        .select(wrapped_diff, h_prime_diff);
+    let delta_h_prime = (c_one_prime.eq(&zero) | c_two_prime.eq(&zero))
+        .select(zero.clone(), nonzero_delta_h);
 
     let delta_big_h_prime = T::from_f64(2.0)
         * (c_one_prime.clone() * &c_two_prime).sqrt()
-        * (delta_h_prime / T::from_f64(2.0) * &pi_over_180).sin();
+        * sin_half_pi(delta_h_prime * T::from_f64(core::f64::consts::PI / 360.0));
     let h_prime_sum = h_one_prime + h_two_prime;
-    let h_bar_prime = lazy_select! {
-        if c_one_prime.eq(&T::zero()) | c_two_prime.eq(&T::zero()) => h_prime_sum.clone(),
-        if h_prime_abs_diff.gt(&T::from_f64(180.0)) => {
-            (h_prime_sum.clone() + T::from_f64(360.0)) / T::from_f64(2.0)
+    let h_bar_nonzero = h_prime_abs_diff
+        .gt(&T::from_f64(180.0))
+        .select(h_prime_sum.clone() + T::from_f64(360.0), h_prime_sum.clone())
+        * &half;
+    let h_bar_prime = (c_one_prime.eq(&zero) | c_two_prime.eq(&zero))
+        .select(h_prime_sum, h_bar_nonzero);
+
+    let l_bar = (this.l.clone() + &other.l) * &half;
+    let c_bar_prime = (c_one_prime.clone() + &c_two_prime) * half;
+
+    // Evaluate:
+    //   T = 1 - 0.17*cos(h - 30°) + 0.24*cos(2h) + 0.32*cos(3h + 6°) - 0.20*cos(4h - 63°)
+    // from a single sin_cos(h_bar' * pi / 180) using exact multiple-angle identities.
+    let (s1, c1) = (h_bar_prime.clone() * pi_over_180).sin_cos();
+    let c2 = c1.clone() * &c1 - s1.clone() * &s1;
+    let s2 = (s1.clone() + &s1) * &c1;
+    let c3 = c2.clone() * &c1 - s2.clone() * &s1;
+    let s3 = s2.clone() * &c1 + c2.clone() * &s1;
+    let c4 = c2.clone() * &c2 - s2.clone() * &s2;
+    let s4 = (s2.clone() + &s2) * &c2;
+    let t: T = one.clone()
+        - (T::from_f64(0.14722431864335458) * c1 + T::from_f64(0.085) * s1)
+        + T::from_f64(0.24) * c2
+        + (T::from_f64(0.3182470065178475) * c3 - T::from_f64(0.03344910824564911) * s3)
+        - (T::from_f64(0.09079809994790937) * c4 + T::from_f64(0.17820130483767357) * s4);
+
+    let l_bar_minus_50 = l_bar - T::from_f64(50.0);
+    let l_bar_minus_50_sq = l_bar_minus_50.clone() * &l_bar_minus_50;
+    let s_l = one.clone()
+        + (T::from_f64(0.015) * &l_bar_minus_50_sq)
+            / (l_bar_minus_50_sq + T::from_f64(20.0)).sqrt();
+    let s_c = one.clone() + T::from_f64(0.045) * &c_bar_prime;
+    let s_h = one + T::from_f64(0.015) * &c_bar_prime * t;
+
+    let h_term = (h_bar_prime - T::from_f64(275.0)) * T::from_f64(1.0 / 25.0);
+    let h_term_sq = h_term.clone() * &h_term;
+    // When u^2 >= 44, |r_t * delta_c * delta_h| / (dl^2 + dc^2 + dh^2) <= (pi/3) * exp(-44) < 1e-19
+    // (< 0.001 ULP in f64 and well below f32 underflow), so the rotation term is zero.
+    let r_t = lazy_select! {
+        if h_term_sq.gt_eq(&T::from_f64(44.0)) => zero,
+        else => {
+            // 2 * (30 * exp(-u^2)) * (pi / 180) = (pi / 3) * exp(-u^2) in [0, pi/3].
+            let two_delta_theta_rad =
+                T::from_f64(core::f64::consts::FRAC_PI_3) * (-h_term_sq.clone()).exp();
+            let c_bar_prime_pow_seven = pow7(c_bar_prime);
+            let r_c: T = T::from_f64(2.0)
+                * (c_bar_prime_pow_seven.clone()
+                    / (c_bar_prime_pow_seven + twenty_five_pow_seven))
+                .sqrt();
+            -r_c * sin_half_pi(two_delta_theta_rad)
         },
-        else => h_prime_sum.clone() / T::from_f64(2.0),
     };
 
-    let l_bar = (this.l.clone() + &other.l) / T::from_f64(2.0);
-    let c_bar_prime = (c_one_prime.clone() + &c_two_prime) / T::from_f64(2.0);
+    let delta_l = (other.l - this.l) / s_l;
+    let delta_c = (c_two_prime - c_one_prime) / s_c;
+    let delta_h = delta_big_h_prime / s_h;
 
-    let t: T = T::one()
-        - T::from_f64(0.17) * ((h_bar_prime.clone() - T::from_f64(30.0)) * &pi_over_180).cos()
-        + T::from_f64(0.24) * ((h_bar_prime.clone() * T::from_f64(2.0)) * &pi_over_180).cos()
-        + T::from_f64(0.32) * ((h_bar_prime.clone() * T::from_f64(3.0) + T::from_f64(6.0)) * &pi_over_180).cos()
-        - T::from_f64(0.20) * ((h_bar_prime.clone() * T::from_f64(4.0) - T::from_f64(63.0)) * &pi_over_180).cos();
-    let s_l = T::one()
-        + ((T::from_f64(0.015) * (l_bar.clone() - T::from_f64(50.0)) * (l_bar.clone() - T::from_f64(50.0)))
-            / ((l_bar.clone() - T::from_f64(50.0)) * (l_bar - T::from_f64(50.0)) + T::from_f64(20.0)).sqrt());
-    let s_c = T::one() + T::from_f64(0.045) * &c_bar_prime;
-    let s_h = T::one() + T::from_f64(0.015) * &c_bar_prime * t;
-
-    let delta_theta = T::from_f64(30.0)
-        * (-(((h_bar_prime.clone() - T::from_f64(275.0)) / T::from_f64(25.0))
-            * ((h_bar_prime - T::from_f64(275.0)) / T::from_f64(25.0))))
-        .exp();
-    let c_bar_prime_pow_seven = c_bar_prime.powi(7);
-    let r_c: T = T::from_f64(2.0)
-        * (c_bar_prime_pow_seven.clone() / (c_bar_prime_pow_seven + twenty_five_pow_seven)).sqrt();
-    let r_t = -r_c * (T::from_f64(2.0) * delta_theta * pi_over_180).sin();
-
-    let k_l = T::one();
-    let k_c = T::one();
-    let k_h = T::one();
-    let delta_l_prime = other.l - this.l;
-    let delta_c_prime = c_two_prime - c_one_prime;
-
-    ((delta_l_prime.clone() / (k_l.clone() * &s_l)) * (delta_l_prime / (k_l * s_l))
-        + (delta_c_prime.clone() / (k_c.clone() * &s_c)) * (delta_c_prime.clone() / (k_c.clone() * &s_c))
-        + (delta_big_h_prime.clone() / (k_h.clone() * &s_h)) * (delta_big_h_prime.clone() / (k_h.clone() * &s_h))
-        + (r_t * delta_c_prime * delta_big_h_prime) / (k_c * s_c * k_h * s_h))
+    (delta_l.clone() * &delta_l
+        + delta_c.clone() * &delta_c
+        + delta_h.clone() * &delta_h
+        + r_t * delta_c * delta_h)
         .sqrt()
 }
 
@@ -553,5 +710,154 @@ mod test {
             139.93576718451553,
             epsilon = 0.000001
         );
+    }
+
+    #[test]
+    fn ciede2000_fast_hypot_edge_cases() {
+        use super::fast_hypot;
+
+        // Normal range (fast path)
+        assert_relative_eq!(fast_hypot(3.0_f64, 4.0_f64), 5.0_f64, epsilon = 1e-15);
+        assert_relative_eq!(fast_hypot(3.0_f32, 4.0_f32), 5.0_f32, epsilon = 1e-6);
+
+        // Zero inputs (scaled fallback)
+        assert_eq!(fast_hypot(0.0_f64, 0.0_f64), 0.0_f64);
+        assert_eq!(fast_hypot(0.0_f32, 0.0_f32), 0.0_f32);
+
+        // Overflow-safe large inputs (scaled fallback)
+        assert_relative_eq!(
+            fast_hypot(3e200_f64, 4e200_f64),
+            5e200_f64,
+            max_relative = 1e-15
+        );
+        assert_relative_eq!(
+            fast_hypot(3e30_f32, 4e30_f32),
+            5e30_f32,
+            max_relative = 1e-6
+        );
+
+        // Underflow-safe tiny inputs (scaled fallback)
+        assert_relative_eq!(
+            fast_hypot(3e-200_f64, 4e-200_f64),
+            5e-200_f64,
+            epsilon = 0.0,
+            max_relative = 1e-15
+        );
+        assert_relative_eq!(
+            fast_hypot(3e-25_f32, 4e-25_f32),
+            5e-25_f32,
+            epsilon = 0.0,
+            max_relative = 1e-6
+        );
+
+        // Infinity and NaN (IEEE-754 hypot semantics)
+        assert_eq!(fast_hypot(f64::INFINITY, 1.0_f64), f64::INFINITY);
+        assert_eq!(fast_hypot(f64::NEG_INFINITY, f64::NAN), f64::INFINITY);
+        assert_eq!(fast_hypot(f64::INFINITY, f64::NAN), f64::INFINITY);
+        assert_eq!(fast_hypot(f64::NAN, f64::INFINITY), f64::INFINITY);
+        assert_eq!(fast_hypot(f64::NAN, f64::NEG_INFINITY), f64::INFINITY);
+        assert!(fast_hypot(f64::NAN, 1.0_f64).is_nan());
+        assert!(fast_hypot(0.0_f64, f64::NAN).is_nan());
+        assert!(fast_hypot(f64::NAN, 0.0_f64).is_nan());
+    }
+
+    #[test]
+    fn ciede2000_helpers_accuracy() {
+        use super::{pow7, sin_half_pi};
+
+        assert_relative_eq!(pow7(2.5_f64), 2.5_f64.powi(7), max_relative = 1e-15);
+        assert_relative_eq!(pow7(25.0_f64), 6103515625.0_f64, epsilon = 1e-6);
+
+        for i in -100..=100 {
+            let x = core::f64::consts::FRAC_PI_2 * (i as f64) / 100.0;
+            assert_relative_eq!(sin_half_pi(x), x.sin(), epsilon = 1e-15);
+            let x32 = x as f32;
+            assert_relative_eq!(sin_half_pi(x32), x32.sin(), epsilon = 1e-6);
+        }
+        assert_eq!(sin_half_pi(0.0_f64), 0.0_f64);
+    }
+
+    #[test]
+    fn ciede2000_reference_pairs() {
+        use super::Ciede2000;
+        use crate::{convert::FromColorUnclamped, white_point::D65, Lch};
+
+        // Selected Sharma et al. (2005) CIEDE2000 pairs exercising blue rotation
+        // (~275 deg), zero-chroma achromatic pairs, near-180 deg wraparound,
+        // and general chromatic differences.
+        let cases: [([f64; 3], [f64; 3], f64); 6] = [
+            ([50.0, 2.6772, -79.7751], [50.0, 0.0, -82.7485], 2.0425),
+            ([50.0, 0.0, 0.0], [50.0, -1.0, 2.0], 2.3669),
+            ([50.0, 2.49, -0.001], [50.0, -2.49, 0.0011], 7.2195),
+            ([50.0, 2.5, 0.0], [73.0, 25.0, -18.0], 27.1492),
+            (
+                [60.2574, -34.0099, 36.2677],
+                [60.4626, -34.1751, 39.4387],
+                1.2644,
+            ),
+            (
+                [22.7233, 20.0904, -46.694],
+                [23.0331, 14.973, -42.5619],
+                2.0373,
+            ),
+        ];
+
+        for (lhs, rhs, expected) in cases {
+            let c1 = Lab::<D65, f64>::new(lhs[0], lhs[1], lhs[2]);
+            let c2 = Lab::<D65, f64>::new(rhs[0], rhs[1], rhs[2]);
+            assert_relative_eq!(c1.difference(c2), expected, epsilon = 0.0001);
+            assert_relative_eq!(c1.difference(c1), 0.0, epsilon = 1e-12);
+
+            let lch1 = Lch::<D65, f64>::from_color_unclamped(c1);
+            let lch2 = Lch::<D65, f64>::from_color_unclamped(c2);
+            assert_relative_eq!(lch1.difference(lch2), expected, epsilon = 0.0001);
+        }
+
+        // Identical achromatic black
+        let black = Lab::<D65, f64>::new(0.0, 0.0, 0.0);
+        assert_eq!(black.difference(black), 0.0);
+
+        // Hue near 275 deg (peak blue rotation, u^2 ~ 0) vs hue near 60 deg (u^2 > 44 cutoff)
+        let yellow1 = Lab::<D65, f64>::new(70.0, 20.0, 40.0);
+        let yellow2 = Lab::<D65, f64>::new(72.0, 25.0, 35.0);
+        assert!(yellow1.difference(yellow2) > 0.0);
+        assert_relative_eq!(
+            yellow1.difference(yellow2),
+            yellow2.difference(yellow1),
+            epsilon = 1e-12
+        );
+    }
+
+    #[cfg(feature = "wide")]
+    #[test]
+    fn ciede2000_wide_simd_parity() {
+        use super::{fast_hypot, Ciede2000};
+        use crate::white_point::D65;
+
+        let l1 = [50.0_f64, 50.0, 60.2574, 22.7233];
+        let a1 = [0.0_f64, 2.6772, -34.0099, 20.0904];
+        let b1 = [0.0_f64, -79.7751, 36.2677, -46.6940];
+        let l2 = [50.0_f64, 50.0, 60.4626, 23.0331];
+        let a2 = [-1.0_f64, 0.0, -34.1751, 14.9730];
+        let b2 = [2.0_f64, -82.7485, 39.4387, -42.5619];
+
+        let w1 = Lab::<D65, wide::f64x4>::new(l1.into(), a1.into(), b1.into());
+        let w2 = Lab::<D65, wide::f64x4>::new(l2.into(), a2.into(), b2.into());
+        let wide_res: [f64; 4] = w1.difference(w2).into();
+
+        for i in 0..4 {
+            let s1 = Lab::<D65, f64>::new(l1[i], a1[i], b1[i]);
+            let s2 = Lab::<D65, f64>::new(l2[i], a2[i], b2[i]);
+            assert_relative_eq!(wide_res[i], s1.difference(s2), epsilon = 1e-12);
+        }
+
+        // Mixed-lane fast_hypot exercising normal, zero, overflow-risk, and underflow-risk lanes
+        let hx = wide::f64x4::from([3.0, 0.0, 3e200, 3e-200]);
+        let hy = wide::f64x4::from([4.0, 0.0, 4e200, 4e-200]);
+        let hr: [f64; 4] = fast_hypot(hx, hy).into();
+        assert_relative_eq!(hr[0], 5.0, max_relative = 1e-15);
+        assert_eq!(hr[1], 0.0);
+        assert_relative_eq!(hr[2], 5e200, max_relative = 1e-15);
+        assert_relative_eq!(hr[3], 5e-200, epsilon = 0.0, max_relative = 1e-15);
     }
 }

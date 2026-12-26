@@ -9,8 +9,8 @@ use crate::{
     angle::RealAngle,
     bool_mask::{HasBoolMask, LazySelect},
     color_difference::{
-        get_ciede2000_difference, Ciede2000, DeltaE, EuclideanDistance, ImprovedDeltaE,
-        LabColorDiff,
+        get_ciede2000_difference, get_ciede2000_lab_difference, Ciede2000, DeltaE,
+        EuclideanDistance, ImprovedDeltaE, LabColorDiff,
     },
     convert::FromColorUnclamped,
     num::{
@@ -321,7 +321,7 @@ where
 
     #[inline]
     fn difference(self, other: Self) -> Self::Scalar {
-        get_ciede2000_difference(self.into(), other.into())
+        get_ciede2000_lab_difference(self, other)
     }
 }
 
