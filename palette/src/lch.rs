@@ -8,7 +8,10 @@ use core::{
 use crate::{
     angle::RealAngle,
     bool_mask::{HasBoolMask, LazySelect},
-    color_difference::{get_ciede2000_difference, Ciede2000, DeltaE, ImprovedDeltaE, LabColorDiff},
+    color_difference::{
+        get_ciede2000_difference, get_ciede2000_lch_difference, Ciede2000, DeltaE, ImprovedDeltaE,
+        LabColorDiff,
+    },
     convert::{FromColorUnclamped, IntoColorUnclamped},
     hues::LabHueIter,
     num::{Abs, Arithmetics, Exp, Hypot, One, PartialCmp, Powi, Real, Sqrt, Trigonometry, Zero},
@@ -268,7 +271,7 @@ where
 
     #[inline]
     fn difference(self, other: Self) -> Self::Scalar {
-        get_ciede2000_difference(self.into(), other.into())
+        get_ciede2000_lch_difference(self, other)
     }
 }
 
